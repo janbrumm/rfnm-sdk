@@ -285,13 +285,25 @@ cmd_deploy() {
 	local ip user pw; ip=$(board_field "$b" ip); user=$(board_field "$b" user); pw=$(board_field "$b" password)
 	[ -n "$ip" ] || die "board '$b' not in boards.toml"
 	[ -d "$OUT/rootfs-overlay" ] || die "nothing built yet"
+	# This overlay updates an existing usrmerged image. Root aliases belong to
+	# the installed OS; shipping a real /lib directory can remove the loader.
+	local root_alias
+	for root_alias in bin sbin lib lib64; do
+		if [ -e "$OUT/rootfs-overlay/$root_alias" ] || [ -L "$OUT/rootfs-overlay/$root_alias" ]; then
+			die "overlay contains /$root_alias; stage these files below /usr instead"
+		fi
+	done
 	echo "will copy out/rootfs-overlay/ -> $user@$ip:/  and out/modules/ -> /rfnm/kernel/"
 	echo "kernel Image/dtb are NOT copied automatically (boot partition or TFTP dir - see docs/nfs-boot.md)"
 	read -r -p "proceed? [y/N] " a; [ "$a" = y ] || exit 1
 	command -v rsync >/dev/null || die "rsync missing on this host (apt install rsync)"
 	local SSHC; board_ssh "$user@$ip" "$pw"
 	require_current_image "$b" "$user@$ip"
-	local RS=(rsync -av -e "${SSHC[*]}")
+	# Check the actual image before writing, then preserve directory symlinks
+	# on the receiver as a second guard against replacing /lib -> usr/lib.
+	"${SSHC[@]}" "$user@$ip" 'test -L /lib && test "$(readlink -f /lib)" = /usr/lib && test -r /lib/ld-linux-aarch64.so.1' ||
+		die "board /lib or dynamic loader is not the expected usrmerge layout; stop and inspect it"
+	local RS=(rsync -av --keep-dirlinks -e "${SSHC[*]}")
 	"${RS[@]}" "$OUT/rootfs-overlay/" "$user@$ip:/"
 	if [ -d "$OUT/modules" ]; then "${RS[@]}" "$OUT/modules/" "$user@$ip:/rfnm/kernel/"; fi
 	"${SSHC[@]}" "$user@$ip" sync
